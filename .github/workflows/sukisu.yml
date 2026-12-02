@@ -1,7 +1,6 @@
-name: Sync SukiSU-Ultra CI Builds
+name: Sync SukiSU Nova CI Builds
 
-# 同步 main 分支 Build Manager 的 Manager 完整版管理器 APK。
-# 使用 SukiSU_ 标签，并与 BakaSU 采用相同的定时计划。
+# 同步 Forgejo main 分支的 CI，从 Codeberg 下载 Manager.zip。
 
 on:
   schedule:
@@ -14,9 +13,11 @@ concurrency:
 
 env:
   N_LATEST_RUNS: 10
-  TARGET_REPO: SukiSU-Ultra/SukiSU-Ultra
+  FORGEJO_URL: https://git.zako.shirkneko.top:20004
+  TARGET_REPO: shirkneko/SukiSU
   TARGET_BRANCH: main
-  TARGET_WORKFLOW_ID: 152806636
+  TARGET_WORKFLOW_ID: ci.yml
+  CODEBERG_ARTIFACT_URL: https://codeberg.org/zako_nya/SukiSU-CI
 
 jobs:
   fetch-and-release:
@@ -31,7 +32,7 @@ jobs:
       - name: Test manager sync logic
         run: python3 -m unittest discover -s tests -v
 
-      - name: Fetch SukiSU-Ultra manager APK and publish release
+      - name: Fetch SukiSU Nova manager APK and publish release
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

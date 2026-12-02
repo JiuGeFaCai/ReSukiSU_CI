@@ -69,16 +69,17 @@ class SyncKowSUTest(unittest.TestCase):
             root = Path(directory)
             (root / "bin").mkdir()
             (root / "scratch").mkdir()
-            fake_gh = root / "bin/gh"
-            shutil.copyfile(ROOT / "tests/fixtures/gh.py", fake_gh)
-            fake_gh.chmod(0o755)
+            for command in ("gh", "curl"):
+                fake_cli = root / "bin" / command
+                shutil.copyfile(ROOT / "tests/fixtures/sync_cli.py", fake_cli)
+                fake_cli.chmod(0o755)
             state_file = root / "state.json"
             state_file.write_text(json.dumps({"routes": routes, "calls": []}))
             summary = root / "summary.md"
             env = {
                 "PATH": str(root / "bin") + os.pathsep + os.defpath,
                 "TMPDIR": str(root / "scratch"),
-                "KOWSU_TEST_STATE": str(state_file),
+                "MANAGER_SYNC_TEST_STATE": str(state_file),
                 "GITHUB_STEP_SUMMARY": str(summary),
                 "GITHUB_REPOSITORY": "example/CI",
                 "TARGET_REPO": "upstream/KernelSU",
@@ -92,7 +93,7 @@ class SyncKowSUTest(unittest.TestCase):
                 cwd=root, env=env, text=True, capture_output=True, timeout=15,
             )
             state = json.loads(state_file.read_text())
-            self.assertNotIn("Unexpected gh request", result.stderr, result.stderr)
+            self.assertNotIn("Unexpected sync request", result.stderr, result.stderr)
             self.assertEqual(list((root / "scratch").iterdir()), [], "Temporary files leaked")
             return result, state["calls"], summary.read_text()
 

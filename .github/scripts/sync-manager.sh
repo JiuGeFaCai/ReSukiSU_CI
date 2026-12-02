@@ -81,11 +81,29 @@ get_release() {
 }
 
 echo "Checking latest $N_LATEST_RUNS runs of $TARGET_REPO (workflow $TARGET_WORKFLOW_ID, branch $TARGET_BRANCH)..."
-runs_response=$(gh api "repos/$TARGET_REPO/actions/workflows/$TARGET_WORKFLOW_ID/runs?branch=$TARGET_BRANCH&per_page=$N_LATEST_RUNS")
-runs_json=$(jq -c '[.workflow_runs[] |
-    select(.event != "pull_request" and .event != "pull_request_target" and .status == "completed")] |
-    reverse | .[] | {id, url: .html_url, sha: .head_sha, conclusion,
-    msg: ((.head_commit.message // "") | split("\n")[0])}' <<< "$runs_response")
+if [[ -n "${FORGEJO_URL:-}" ]]; then
+    : "${CODEBERG_ARTIFACT_URL:?}"
+    workflow_name=CI
+    # Forgejo 需要显式指定 page 才会应用 limit。
+    runs_response=$(curl --fail --silent --show-error --retry 2 --connect-timeout 10 --max-time 60 \
+        --get --data-urlencode "workflow_id=$TARGET_WORKFLOW_ID" \
+        --data-urlencode "ref=refs/heads/$TARGET_BRANCH" --data-urlencode "limit=$N_LATEST_RUNS" \
+        --data-urlencode 'page=1' "$FORGEJO_URL/api/v1/repos/$TARGET_REPO/actions/runs")
+    runs_json=$(jq -c --arg workflow "$TARGET_WORKFLOW_ID" --arg branch "$TARGET_BRANCH" '
+        [.workflow_runs[] |
+            select(.workflow_id == $workflow and .prettyref == $branch) |
+            select(.event != "pull_request" and .event != "pull_request_target") |
+            select(.status | IN("success", "failure", "cancelled", "skipped"))] |
+        reverse | .[] | {id, url: .html_url, sha: .commit_sha, conclusion: .status, msg: .title}
+    ' <<< "$runs_response")
+else
+    workflow_name='Build Manager CI'
+    runs_response=$(gh api "repos/$TARGET_REPO/actions/workflows/$TARGET_WORKFLOW_ID/runs?branch=$TARGET_BRANCH&per_page=$N_LATEST_RUNS")
+    runs_json=$(jq -c '[.workflow_runs[] |
+        select(.event != "pull_request" and .event != "pull_request_target" and .status == "completed")] |
+        reverse | .[] | {id, url: .html_url, sha: .head_sha, conclusion,
+        msg: ((.head_commit.message // "") | split("\n")[0])}' <<< "$runs_response")
+fi
 
 if [[ -z "$runs_json" ]]; then
     echo "No completed non-PR builds to sync."
@@ -95,6 +113,7 @@ fi
 # here-string 保留计数；API 调用先完整结束，避免 pipefail + head 的 SIGPIPE。
 while IFS= read -r run; do
     run_id=$(jq -r '.id' <<< "$run")
+    [[ "$run_id" =~ ^[0-9]+$ ]] || fail "Invalid upstream run id."
     run_url=$(jq -r '.url' <<< "$run")
     run_sha=$(jq -r '.sha' <<< "$run")
     run_msg=$(jq -r '.msg' <<< "$run")
@@ -117,25 +136,39 @@ while IFS= read -r run; do
     repair_release=$release_exists
     release_is_draft=$(jq -r '.draft // false' <<< "$release_json")
 
-    # 只同步配置的完整管理器产物，其他变体不能代替。
-    # 必须取完所有页：上游一次构建有约 40 个产物。
-    artifacts_response=$(gh api --paginate "repos/$TARGET_REPO/actions/runs/$run_id/artifacts?per_page=100")
-    artifact_ids=$(jq -r --arg name "$ARTIFACT_NAME" \
-        '.artifacts[] | select(.name == $name and (.expired | not)) | .id' \
-        <<< "$artifacts_response")
-    art_id=${artifact_ids%%$'\n'*}
-    if [[ -z "$art_id" ]]; then
-        if [[ "$run_conclusion" == success ]]; then
-            fail "Successful upstream run $run_id has no unexpired $ARTIFACT_NAME artifact."
-        fi
-        skipped=$((skipped + 1))
-        echo "::warning::Upstream run $run_id concluded $run_conclusion without a manager artifact. Skipping."
-        continue
-    fi
-
     run_dir="$sync_tmp/$run_id"
     mkdir -p "$run_dir"
-    gh api "repos/$TARGET_REPO/actions/artifacts/$art_id/zip" > "$run_dir/manager.zip"
+    if [[ -n "${FORGEJO_URL:-}" ]]; then
+        # Codeberg 的 run- 标签使用 Forgejo API 的 id。运行页面使用 index_in_repo。
+        archive_url="$CODEBERG_ARTIFACT_URL/releases/download/run-$run_id/$ARTIFACT_NAME.zip"
+        archive_status=$(curl --silent --show-error --location --retry 2 --connect-timeout 10 --max-time 1800 \
+            --output "$run_dir/manager.zip" --write-out '%{http_code}' "$archive_url")
+        case "$archive_status" in
+            200) ;;
+            404)
+                skipped=$((skipped + 1))
+                echo "::warning::Codeberg has no retained $ARTIFACT_NAME archive for run $run_id. Skipping."
+                continue
+                ;;
+            *) fail "Cannot download $ARTIFACT_NAME for run $run_id (HTTP $archive_status)." ;;
+        esac
+    else
+        # 取完所有页，按产物名称选择完整管理器。
+        artifacts_response=$(gh api --paginate "repos/$TARGET_REPO/actions/runs/$run_id/artifacts?per_page=100")
+        artifact_ids=$(jq -r --arg name "$ARTIFACT_NAME" \
+            '.artifacts[] | select(.name == $name and (.expired | not)) | .id' \
+            <<< "$artifacts_response")
+        art_id=${artifact_ids%%$'\n'*}
+        if [[ -z "$art_id" ]]; then
+            if [[ "$run_conclusion" == success ]]; then
+                fail "Successful upstream run $run_id has no unexpired $ARTIFACT_NAME artifact."
+            fi
+            skipped=$((skipped + 1))
+            echo "::warning::Upstream run $run_id concluded $run_conclusion without a manager artifact. Skipping."
+            continue
+        fi
+        gh api "repos/$TARGET_REPO/actions/artifacts/$art_id/zip" > "$run_dir/manager.zip"
+    fi
     unzip -q -o "$run_dir/manager.zip" -d "$run_dir"
     find "$run_dir" -type f -name "${APK_PREFIX}*_*-release.apk" -size +0c -print0 > "$sync_tmp/apks"
     mapfile -d '' -t apk_files < "$sync_tmp/apks"
@@ -145,8 +178,8 @@ while IFS= read -r run; do
     apk_file=${apk_files[0]}
     apk_size=$(stat -c '%s' "$apk_file")
     release_title=$(basename "$apk_file" .apk | sed -E "s/^${APK_PREFIX}_v/${SYNC_NAME} v/; s/-release$//")
-    printf '从 %s 的 Build Manager CI 构建自动同步（%s 完整版管理器 APK）。\n\n- 上游 run：%s\n- commit：%s\n- 提交信息：%s\n' \
-        "$TARGET_REPO" "$ARTIFACT_NAME" "$run_url" "$run_sha" "$run_msg" > "$sync_tmp/notes.md"
+    printf '从 %s 的 %s 构建自动同步（%s 完整版管理器 APK）。\n\n- 上游 run：%s\n- commit：%s\n- 提交信息：%s\n' \
+        "$TARGET_REPO" "$workflow_name" "$ARTIFACT_NAME" "$run_url" "$run_sha" "$run_msg" > "$sync_tmp/notes.md"
 
     if [[ "$repair_release" == true ]]; then
         echo "Repairing incomplete release $tag_name..."
