@@ -33,7 +33,8 @@ BAKA_ARM = "BakaSU_v4.2.0-rc3_35304-arm64-v8a-release.apk"
 BAKA_UNIVERSAL = "BakaSU_v4.2.0-rc3_35304-universal-release.apk"
 KOWSU_APK = "KowSU_v3.3.0_32732-release.apk"
 SUKISU_APK = "SukiSU_Nova_v3.0.0-r1_35134-release.apk"
-APKS = [BAKA_ARM, BAKA_UNIVERSAL, KOWSU_APK, SUKISU_APK]
+APKS = [BAKA_ARM, KOWSU_APK, SUKISU_APK]
+APK_IDS = {BAKA_ARM: 100, BAKA_UNIVERSAL: 101, KOWSU_APK: 102, SUKISU_APK: 103}
 APK_CONTENT = "test APK"
 TAG = "Managers_41_42_825"
 UPLOAD = f"release upload {TAG}"
@@ -57,7 +58,7 @@ def release_record(tag=TAG, *, draft=False, names=APKS):
         "id": 777, "tag_name": tag, "draft": draft,
         "html_url": f"https://github.com/{REPO}/releases/tag/{tag}",
         "assets": [
-            {"id": 100 + APKS.index(name), "name": name,
+            {"id": APK_IDS[name], "name": name,
              "size": len(APK_CONTENT), "state": "uploaded"}
             for name in names
         ],
@@ -167,12 +168,13 @@ class SyncManagersTest(unittest.TestCase):
         self.assertIn("SukiSU_Forgejo_825", summary)
 
     def test_unchanged_bundle_does_not_download_or_publish(self):
-        routes = sync_routes(release_record())
+        routes = sync_routes(release_record(names=[*APKS, BAKA_UNIVERSAL]))
         routes[SUKISU_RUNS] = runs(forgejo_run(824))
         result, calls, summary = self.run_sync(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(len(calls), 4)
         self.assertIn("已同步", summary)
+        self.assertNotIn(BAKA_UNIVERSAL, summary)
 
     def test_draft_is_resumed_by_uploading_only_the_missing_apk(self):
         routes = sync_routes(release_record(draft=True, names=APKS[:-1])) | upstream_apks()

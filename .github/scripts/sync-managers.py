@@ -24,7 +24,6 @@ class Manager:
     apk_pattern: str
     legacy_tag: str
     run_limit: int = 10
-    keep_variants: bool = False
     forgejo: bool = False
 
     def matches_apk(self, name):
@@ -34,8 +33,8 @@ class Manager:
 MANAGERS = (
     Manager(
         "BakaSU", "Baka-SU/BakaSU", "main", "build-manager.yml", "Manager-release",
-        r"(?:BakaSU|ReSukiSU)[A-Za-z0-9_.+-]*_\d+(?:-[A-Za-z0-9_.+-]+)?-release\.apk",
-        "ReSukiSU", run_limit=50, keep_variants=True,
+        r"(?:BakaSU|ReSukiSU)[A-Za-z0-9_.+-]*_\d+-arm64-v8a-release\.apk",
+        "ReSukiSU", run_limit=50,
     ),
     Manager(
         "KowSU", "KOWX712/KernelSU", "master", "189547700", "manager",
@@ -110,7 +109,7 @@ def previous_builds(releases_endpoint):
                     if asset["state"] == "uploaded" and asset["size"] > 0
                     and manager.matches_apk(asset["name"])
                 ]
-                if apks and (manager.keep_variants or len(apks) == 1):
+                if len(apks) == 1:
                     previous[manager] = Build(run_id, release["html_url"], apks)
 
         if len(previous) == len(MANAGERS) or len(releases) < PAGE_SIZE:
@@ -182,7 +181,7 @@ def extract_apks(manager, archive_path, destination):
             if name in apks:
                 raise ValueError(f"{manager.name} archive contains duplicate APK {name}.")
             apks[name] = member
-        if not apks or (not manager.keep_variants and len(apks) != 1):
+        if len(apks) != 1:
             raise ValueError(f"Unexpected APK count for {manager.name}: {len(apks)}.")
 
         for name, member in sorted(apks.items()):

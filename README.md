@@ -2,7 +2,7 @@
 
 本仓库同步三款 Android Root 管理器的 CI 构建，每个合集在 GitHub Releases 提供三款应用的 APK。
 
-- BakaSU（原 ReSukiSU）使用 GitHub Actions 的 `Manager-release`，保留通用版及各架构的 APK。[BakaSU](https://github.com/Baka-SU/BakaSU)
+- BakaSU（原 ReSukiSU）从 GitHub Actions 的 `Manager-release` 取 `arm64-v8a` 版 APK。[BakaSU](https://github.com/Baka-SU/BakaSU)
 - KowSU 使用 GitHub Actions 的 `Build Manager` 构建中的完整版管理器 APK。[KowSU](https://github.com/KOWX712/KernelSU)
 - SukiSU Nova 在 Forgejo 查询构建，从 Codeberg 的 `Manager.zip` 取完整版管理器 APK。[Forgejo](https://git.zako.shirkneko.top:20004/shirkneko/SukiSU) · [Codeberg](https://codeberg.org/zako_nya/SukiSU-CI/releases)
 
