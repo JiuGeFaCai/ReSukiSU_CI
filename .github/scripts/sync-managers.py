@@ -1,0 +1,306 @@
+"""Mirror the newest available builds of all three managers in one release."""
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import urlencode
+from zipfile import BadZipFile, ZipFile
+
+
+@dataclass(frozen=True)
+class Manager:
+    name: str
+    repo: str
+    branch: str
+    workflow: str
+    artifact: str
+    apk_pattern: str
+    legacy_tag: str
+    run_limit: int = 10
+    keep_variants: bool = False
+    forgejo: bool = False
+
+    def matches_apk(self, name):
+        return re.fullmatch(self.apk_pattern, name) is not None
+
+
+MANAGERS = (
+    Manager(
+        "BakaSU", "Baka-SU/BakaSU", "main", "build-manager.yml", "Manager-release",
+        r"(?:BakaSU|ReSukiSU)[A-Za-z0-9_.+-]*_\d+(?:-[A-Za-z0-9_.+-]+)?-release\.apk",
+        "ReSukiSU", run_limit=50, keep_variants=True,
+    ),
+    Manager(
+        "KowSU", "KOWX712/KernelSU", "master", "189547700", "manager",
+        r"KowSU[A-Za-z0-9_.+-]*_[A-Za-z0-9_.+-]+-release\.apk", "KowSU",
+    ),
+    Manager(
+        "SukiSU Nova", "shirkneko/SukiSU", "main", "ci.yml", "Manager",
+        r"SukiSU_Nova[A-Za-z0-9_.+-]*_[A-Za-z0-9_.+-]+-release\.apk",
+        "SukiSU_Forgejo", forgejo=True,
+    ),
+)
+FORGEJO_URL = "https://git.zako.shirkneko.top:20004"
+CODEBERG_URL = "https://codeberg.org/zako_nya/SukiSU-CI"
+BUNDLE_TAG = re.compile(r"Managers_(\d+)_(\d+)_(\d+)")
+PAGE_SIZE = 100
+
+
+@dataclass(frozen=True)
+class Apk:
+    name: str
+    size: int
+    asset_id: int | None = None
+
+
+@dataclass(frozen=True)
+class Build:
+    run_id: int
+    source_url: str
+    apks: list[Apk]
+
+
+def output(*command):
+    return subprocess.check_output(command, text=True).strip()
+
+
+def github_json(endpoint, *args):
+    return json.loads(output("gh", "api", endpoint, *args))
+
+
+def previous_builds(releases_endpoint):
+    """Read published APKs for fallback and track drafts for upload retries."""
+    previous = {}
+    bundles = {}
+    page = 1
+    while True:
+        releases = github_json(f"{releases_endpoint}?per_page={PAGE_SIZE}&page={page}")
+        if not isinstance(releases, list):
+            raise ValueError("GitHub did not return a list of releases.")
+        for release in releases:
+            tag = release["tag_name"]
+            bundle = BUNDLE_TAG.fullmatch(tag)
+            if bundle:
+                bundles[tag] = release
+            if release["draft"]:
+                continue
+
+            for index, manager in enumerate(MANAGERS):
+                if bundle:
+                    run_id = int(bundle[index + 1])
+                else:
+                    legacy = re.fullmatch(rf"{manager.legacy_tag}_(\d+)", tag)
+                    if not legacy:
+                        continue
+                    run_id = int(legacy[1])
+
+                prior = previous.get(manager)
+                if prior and prior.run_id >= run_id:
+                    continue
+                apks = [
+                    Apk(asset["name"], asset["size"], asset["id"])
+                    for asset in release["assets"]
+                    if asset["state"] == "uploaded" and asset["size"] > 0
+                    and manager.matches_apk(asset["name"])
+                ]
+                if apks and (manager.keep_variants or len(apks) == 1):
+                    previous[manager] = Build(run_id, release["html_url"], apks)
+
+        if len(previous) == len(MANAGERS) or len(releases) < PAGE_SIZE:
+            return previous, bundles
+        page += 1
+
+
+def upstream_runs(manager):
+    if manager.forgejo:
+        query = urlencode({
+            "workflow_id": manager.workflow, "ref": f"refs/heads/{manager.branch}",
+            "limit": manager.run_limit, "page": 1,
+        })
+        url = f"{FORGEJO_URL}/api/v1/repos/{manager.repo}/actions/runs?{query}"
+        response = json.loads(output(
+            "curl", "--fail", "--silent", "--show-error", "--retry", "2",
+            "--connect-timeout", "10", "--max-time", "60", url,
+        ))
+        runs = [
+            run for run in response["workflow_runs"]
+            if run["workflow_id"] == manager.workflow and run["prettyref"] == manager.branch
+            and run["status"] in ("success", "failure", "cancelled", "skipped")
+        ]
+    else:
+        endpoint = f"repos/{manager.repo}/actions/workflows/{manager.workflow}/runs"
+        response = github_json(f"{endpoint}?branch={manager.branch}&per_page={manager.run_limit}")
+        runs = [run for run in response["workflow_runs"] if run["status"] == "completed"]
+
+    eligible = [run for run in runs if run["event"] not in ("pull_request", "pull_request_target")]
+    return sorted(eligible, key=lambda run: int(run["id"]), reverse=True)
+
+
+def download_archive(manager, run_id, destination):
+    if manager.forgejo:
+        url = f"{CODEBERG_URL}/releases/download/run-{run_id}/{manager.artifact}.zip"
+        status = output(
+            "curl", "--silent", "--show-error", "--location", "--retry", "2",
+            "--connect-timeout", "10", "--max-time", "1800",
+            "--output", str(destination), "--write-out", "%{http_code}", url,
+        )
+        if status == "404":
+            return False
+        if status != "200":
+            raise ValueError(f"Cannot download {manager.artifact} for run {run_id} (HTTP {status}).")
+    else:
+        repo = f"repos/{manager.repo}"
+        artifact_name = json.dumps(manager.artifact)
+        artifact_ids = output(
+            "gh", "api", "--paginate", f"{repo}/actions/runs/{run_id}/artifacts?per_page=100",
+            "--jq", f".artifacts[] | select(.name == {artifact_name} and (.expired | not)) | .id",
+        ).splitlines()
+        if not artifact_ids:
+            return False
+        with destination.open("wb") as archive:
+            subprocess.run(
+                ["gh", "api", f"{repo}/actions/artifacts/{int(artifact_ids[0])}/zip"],
+                stdout=archive, check=True,
+            )
+    return True
+
+
+def extract_apks(manager, archive_path, destination):
+    with ZipFile(archive_path) as archive:
+        apks = {}
+        for member in archive.infolist():
+            name = PurePosixPath(member.filename).name
+            if member.is_dir() or member.file_size == 0 or not manager.matches_apk(name):
+                continue
+            if name in apks:
+                raise ValueError(f"{manager.name} archive contains duplicate APK {name}.")
+            apks[name] = member
+        if not apks or (not manager.keep_variants and len(apks) != 1):
+            raise ValueError(f"Unexpected APK count for {manager.name}: {len(apks)}.")
+
+        for name, member in sorted(apks.items()):
+            with archive.open(member) as source, (destination / name).open("wb") as apk_file:
+                shutil.copyfileobj(source, apk_file)
+    return [Apk(name, member.file_size) for name, member in sorted(apks.items())]
+
+
+def latest_build(manager, previous, directory):
+    archive = directory / "manager.zip"
+    for run in upstream_runs(manager):
+        run_id = int(run["id"])
+        if previous and run_id <= previous.run_id:
+            break
+        if download_archive(manager, run_id, archive):
+            apks = extract_apks(manager, archive, directory)
+            archive.unlink()
+            print(f"{manager.name}: using upstream build {run_id}.")
+            return Build(run_id, run["html_url"], apks)
+        print(f"::warning::{manager.name} run {run_id} has no available {manager.artifact} archive.")
+    if previous:
+        print(f"{manager.name}: reusing published build {previous.run_id}.")
+        return previous
+    raise ValueError(f"No available manager APK for {manager.name}.")
+
+
+def missing_apks(release, apks):
+    uploaded = {
+        asset["name"]: asset["size"]
+        for asset in release["assets"]
+        if asset["state"] == "uploaded"
+    }
+    return {apk.name for apk in apks if uploaded.get(apk.name) != apk.size}
+
+
+def publish_bundle(repo, releases_endpoint, tag, release, builds, directory, notes):
+    apks = [apk for build in builds.values() for apk in build.apks]
+    missing = missing_apks(release, apks) if release else {apk.name for apk in apks}
+    if release and not release["draft"] and not missing:
+        return "已同步", release
+
+    upload_paths = []
+    for manager, build in builds.items():
+        for apk in build.apks:
+            if apk.name not in missing:
+                continue
+            path = directory / manager.name / apk.name
+            if apk.asset_id is not None:
+                with path.open("wb") as apk_file:
+                    subprocess.run(
+                        ["gh", "api", "-H", "Accept: application/octet-stream",
+                         f"{releases_endpoint}/assets/{apk.asset_id}"],
+                        stdout=apk_file, check=True,
+                    )
+            if path.stat().st_size != apk.size:
+                raise ValueError(f"APK size does not match for {apk.name}.")
+            upload_paths.append(str(path))
+
+    repairing = release is not None
+    if release is None:
+        date = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        release = github_json(
+            releases_endpoint, "--method", "POST", "-f", f"tag_name={tag}",
+            "-f", f"name=管理器 APK 合集 · {date}", "-f", f"body={notes}", "-F", "draft=true",
+        )
+        if not release["draft"]:
+            raise ValueError(f"GitHub did not create {tag} as a draft.")
+
+    endpoint = f"{releases_endpoint}/{release['id']}"
+    if upload_paths:
+        subprocess.run(
+            ["gh", "release", "upload", tag, *upload_paths, "--repo", repo, "--clobber"],
+            check=True,
+        )
+        release = github_json(endpoint)
+    if missing_apks(release, apks):
+        raise ValueError(f"Release {tag} is missing one or more expected APKs.")
+
+    if release["draft"]:
+        release = github_json(
+            endpoint, "--method", "PATCH", "-F", "draft=false", "-f", "make_latest=true",
+        )
+        if release["draft"] or missing_apks(release, apks):
+            raise ValueError(f"GitHub did not publish {tag} with all expected APKs.")
+
+    return "已补全" if repairing else "已发布", release
+
+
+def main():
+    repo = os.environ["GITHUB_REPOSITORY"]
+    releases_endpoint = f"repos/{repo}/releases"
+    previous, bundles = previous_builds(releases_endpoint)
+    with tempfile.TemporaryDirectory(prefix="manager-sync-") as temp:
+        directory = Path(temp)
+        builds = {}
+        for manager in MANAGERS:
+            stage = directory / manager.name
+            stage.mkdir()
+            builds[manager] = latest_build(manager, previous.get(manager), stage)
+
+        tag = "Managers_" + "_".join(str(build.run_id) for build in builds.values())
+        notes = ""
+        for manager, build in builds.items():
+            notes += f"- **{manager.name}** · [构建 {build.run_id}]({build.source_url})\n"
+            notes += "".join(f"  - `{apk.name}`\n" for apk in build.apks)
+        result, release = publish_bundle(
+            repo, releases_endpoint, tag, bundles.get(tag), builds, directory, notes,
+        )
+        summary = f"### {result} · [{tag}]({release['html_url']})\n\n{notes}"
+        print(summary)
+        if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary_path, "a", encoding="utf-8") as file:
+                file.write(summary)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BadZipFile, KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"::error::Manager sync failed: {error}", file=sys.stderr)
+        sys.exit(1)

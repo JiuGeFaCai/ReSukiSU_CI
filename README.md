@@ -1,20 +1,17 @@
 # ReSukiSU_CI
-这里自动同步 BakaSU（原 ReSukiSU）、KowSU 和 SukiSU Nova 的管理器 CI 构建并发布到 Releases，无需 fork。
 
-BakaSU 使用 `17 */5 * * *` 定时同步（UTC 00:17、05:17、10:17、15:17、20:17）。
+本仓库同步三款 Android Root 管理器的 CI 构建，每个合集在 GitHub Releases 提供三款应用的 APK。
 
-## KowSU
-本仓库同时自动同步 [KowSU](https://github.com/KOWX712/KernelSU)（KernelSU 的 Material 主题分支）Build Manager 的 manager 完整版管理器 APK。
-同步任务见 `.github/workflows/kowsu.yml`，Release tag 前缀为 `KowSU_`（BakaSU 为 `ReSukiSU_`），使用 `43 */10 * * *` 定时检查上游构建（UTC 00:43、10:43、20:43）。
-cron 按天重置小时范围，因此这两个任务的跨天间隔均为 4 小时。
-运行摘要会列出新增发布、补传附件、已同步和上游失败的数量。API 请求失败、成功构建缺少 manager 产物或 APK 不符合预期时，任务会明确失败；已有 Release 缺少 APK 时会尝试补传。
+- BakaSU（原 ReSukiSU）使用 GitHub Actions 的 `Manager-release`，保留通用版及各架构的 APK。[BakaSU](https://github.com/Baka-SU/BakaSU)
+- KowSU 使用 GitHub Actions 的 `Build Manager` 构建中的完整版管理器 APK。[KowSU](https://github.com/KOWX712/KernelSU)
+- SukiSU Nova 在 Forgejo 查询构建，从 Codeberg 的 `Manager.zip` 取完整版管理器 APK。[Forgejo](https://git.zako.shirkneko.top:20004/shirkneko/SukiSU) · [Codeberg](https://codeberg.org/zako_nya/SukiSU-CI/releases)
 
-同步脚本的回归测试：`python3 -m unittest discover -s tests -v`（需要 Python 3、Bash、jq 和 unzip）。
+`Sync Manager APKs` 在 UTC 00:17、05:17、10:17、15:17 和 20:17 检查更新，也可以在 Actions 页面手动运行。
 
-## SukiSU Nova
+每次取各应用最新可用的构建。某款应用没有新包时，沿用已有 Release 中的 APK。三款应用的构建 ID 组成 `Managers_<BakaSU>_<KowSU>_<SukiSU>` 标签，同一组合只发布一次。合集收齐 APK 并核对附件大小后设为 Latest。
 
-工作流读取 Forgejo 上 `main` 分支的 `ci.yml` 运行记录，从 Codeberg 的 `run-<run_id>` 发布下载 `Manager.zip` 中的完整版管理器 APK。[Forgejo 源码仓库](https://git.zako.shirkneko.top:20004/shirkneko/SukiSU) · [Codeberg 构建产物](https://codeberg.org/zako_nya/SukiSU-CI/releases)
+运行回归测试需要 Python 3.10+ 和 jq。
 
-`.github/workflows/sukisu.yml` 按 `17 */5 * * *` 定时同步，也可手动检查最近 10 次构建。可回填的范围取决于 Codeberg 仍保留的归档。
-
-Forgejo 构建使用 `SukiSU_Forgejo_<run_id>` 标签去重，旧 GitHub 构建使用 `SukiSU_<run_id>`。发布后会核验附件名称与大小，已有 Release 缺少 APK 时会补传。
+```sh
+python3 -m unittest discover -s tests -v
+```
