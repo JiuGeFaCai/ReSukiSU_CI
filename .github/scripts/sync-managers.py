@@ -52,6 +52,10 @@ BUNDLE_TAG = re.compile(r"Managers_(\d+)_(\d+)_(\d+)")
 PAGE_SIZE = 100
 
 
+class ForgejoUnavailable(ValueError):
+    """Forgejo could not be reached or returned a server error."""
+
+
 @dataclass(frozen=True)
 class Apk:
     name: str
@@ -124,10 +128,24 @@ def upstream_runs(manager):
             "limit": manager.run_limit, "page": 1,
         })
         url = f"{FORGEJO_URL}/api/v1/repos/{manager.repo}/actions/runs?{query}"
-        response = json.loads(output(
-            "curl", "--fail", "--silent", "--show-error", "--retry", "2",
-            "--connect-timeout", "10", "--max-time", "60", url,
-        ))
+        with tempfile.TemporaryDirectory(prefix="manager-sync-forgejo-") as temp:
+            # Writing to a file lets curl discard previous response bodies on retries.
+            response_path = Path(temp) / "runs.json"
+            try:
+                status = output(
+                    "curl", "--silent", "--show-error", "--retry", "2",
+                    "--connect-timeout", "10", "--max-time", "60",
+                    "--output", str(response_path), "--write-out", "%{http_code}", url,
+                )
+            except subprocess.CalledProcessError as error:
+                raise ForgejoUnavailable(
+                    f"Forgejo run lookup failed (curl exit {error.returncode})."
+                ) from error
+            if status.startswith("5"):
+                raise ForgejoUnavailable(f"Forgejo run lookup returned HTTP {status}.")
+            if status != "200":
+                raise ValueError(f"Forgejo run lookup failed (HTTP {status}).")
+            response = json.loads(response_path.read_text(encoding="utf-8"))
         runs = [
             run for run in response["workflow_runs"]
             if run["workflow_id"] == manager.workflow and run["prettyref"] == manager.branch
@@ -192,7 +210,17 @@ def extract_apks(manager, archive_path, destination):
 
 def latest_build(manager, previous, directory):
     archive = directory / "manager.zip"
-    for run in upstream_runs(manager):
+    try:
+        runs = upstream_runs(manager)
+    except ForgejoUnavailable as error:
+        if not previous:
+            raise
+        print(
+            f"::warning::{error} {manager.name}: reusing published build {previous.run_id}."
+        )
+        return previous
+
+    for run in runs:
         run_id = int(run["id"])
         if previous and run_id <= previous.run_id:
             break

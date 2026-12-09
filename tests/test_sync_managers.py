@@ -209,6 +209,40 @@ class SyncManagersTest(unittest.TestCase):
         self.assertIn("No available manager APK for SukiSU Nova", result.stderr)
         self.assertFalse(any("POST" in call for call in calls))
 
+    def test_forgejo_server_error_reuses_sukisu_in_a_new_bundle(self):
+        upstream = upstream_apks()
+        routes = sync_routes(release_record("Managers_41_40_825")) | new_release_routes() | {
+            KOWSU_ARTIFACTS: upstream[KOWSU_ARTIFACTS],
+            KOWSU_ZIP: upstream[KOWSU_ZIP],
+            SUKISU_RUNS: [{"status": 500, "stdout": "Internal server error"}],
+            f"{RELEASES}/assets/100": [{"stdout": APK_CONTENT}],
+            f"{RELEASES}/assets/103": [{"stdout": APK_CONTENT}],
+        }
+        result, calls, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Forgejo run lookup returned HTTP 500.", result.stdout)
+        self.assertIn("SukiSU Nova: reusing published build 825.", result.stdout)
+        self.assertIn("KowSU: using upstream build 42.", result.stdout)
+        upload = next(call for call in calls if call[:2] == ["release", "upload"])
+        self.assertCountEqual([Path(path).name for path in upload[3:upload.index("--repo")]], APKS)
+        self.assertIn(f"已发布 · [{TAG}]", summary)
+
+    def test_forgejo_server_error_without_a_published_sukisu_build_fails(self):
+        routes = sync_routes(release_record(names=APKS[:-1]))
+        routes[SUKISU_RUNS] = [{"status": 500}]
+        result, calls, _ = self.run_sync(routes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Forgejo run lookup returned HTTP 500.", result.stderr)
+        self.assertFalse(any("POST" in call for call in calls))
+
+    def test_forgejo_client_error_is_reported_even_with_a_published_build(self):
+        routes = sync_routes(release_record())
+        routes[SUKISU_RUNS] = [{"status": 404}]
+        result, calls, _ = self.run_sync(routes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Forgejo run lookup failed (HTTP 404).", result.stderr)
+        self.assertFalse(any("POST" in call for call in calls))
+
     def test_unexpected_apk_name_prevents_creating_a_release(self):
         routes = sync_routes() | upstream_apks()
         routes[SUKISU_ZIP] = [{"zip": {SUKISU_APK.replace(".apk", "-spoofed.apk"): APK_CONTENT}}]
