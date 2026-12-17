@@ -16,11 +16,17 @@ FIRST_PAGE = f"{RELEASES}?per_page=100&page=1"
 RELEASE_ID = f"{RELEASES}/777"
 BAKA_REPO = "repos/Baka-SU/BakaSU"
 KOWSU_REPO = "repos/KOWX712/KernelSU"
+FINASU_REPO = "repos/LyraVoid/FinaSU"
+KSU_REPO = "repos/tiann/KernelSU"
+NEXT_REPO = "repos/KernelSU-Next/KernelSU-Next"
 FORGEJO = "https://git.zako.shirkneko.top:20004"
 CODEBERG = "https://codeberg.org/zako_nya/SukiSU-CI"
 
 BAKA_RUNS = f"{BAKA_REPO}/actions/workflows/build-manager.yml/runs?branch=main&per_page=50"
 KOWSU_RUNS = f"{KOWSU_REPO}/actions/workflows/189547700/runs?branch=master&per_page=10"
+FINASU_RUNS = f"{FINASU_REPO}/actions/workflows/build-manager.yml/runs?branch=master&per_page=10"
+KSU_RUNS = f"{KSU_REPO}/actions/workflows/build-manager.yml/runs?branch=main&per_page=10"
+NEXT_RUNS = f"{NEXT_REPO}/actions/workflows/build-manager-ci.yml/runs?branch=dev&per_page=10"
 SUKISU_RUNS = (f"{FORGEJO}/api/v1/repos/shirkneko/SukiSU/actions/runs"
                "?workflow_id=ci.yml&ref=refs%2Fheads%2Fmain&limit=10&page=1")
 BAKA_ARTIFACTS = f"{BAKA_REPO}/actions/runs/41/artifacts?per_page=100"
@@ -33,10 +39,16 @@ BAKA_ARM = "BakaSU_v4.2.0-rc3_35304-arm64-v8a-release.apk"
 BAKA_UNIVERSAL = "BakaSU_v4.2.0-rc3_35304-universal-release.apk"
 KOWSU_APK = "KowSU_v3.3.0_32732-release.apk"
 SUKISU_APK = "SukiSU_Nova_v3.0.0-r1_35134-release.apk"
-APKS = [BAKA_ARM, KOWSU_APK, SUKISU_APK]
-APK_IDS = {BAKA_ARM: 100, BAKA_UNIVERSAL: 101, KOWSU_APK: 102, SUKISU_APK: 103}
+FINASU_APK = "FinaSU_v2.0.6_33435-release.apk"
+KSU_APK = "KernelSU_v3.3.2-7-g6f02d301_32774-release.apk"
+NEXT_APK = "KernelSU_Next_v3.4.2-411-g27f6c02a_33766-release.apk"
+NEXT_SPOOFED = NEXT_APK.replace("_33766", "-spoofed_33766")
+OLD_APKS = [BAKA_ARM, KOWSU_APK, SUKISU_APK]
+APKS = [*OLD_APKS, FINASU_APK, KSU_APK, NEXT_APK]
+APK_IDS = {name: index for index, name in enumerate([BAKA_ARM, BAKA_UNIVERSAL, *APKS[1:]], 100)}
 APK_CONTENT = "test APK"
-TAG = "Managers_41_42_825"
+OLD_TAG = "Managers_41_42_825"
+TAG = f"{OLD_TAG}_43_44_45"
 UPLOAD = f"release upload {TAG}"
 
 
@@ -75,7 +87,29 @@ def sync_routes(*published):
         BAKA_RUNS: runs(run_record(41)),
         KOWSU_RUNS: runs(run_record(42)),
         SUKISU_RUNS: runs(forgejo_run()),
+        FINASU_RUNS: runs(run_record(43)),
+        KSU_RUNS: runs(run_record(44)),
+        NEXT_RUNS: runs(run_record(45)),
     }
+
+
+def new_manager_apks():
+    routes = {}
+    for repo, run_id, apk in (
+        (FINASU_REPO, 43, FINASU_APK), (KSU_REPO, 44, KSU_APK), (NEXT_REPO, 45, NEXT_APK),
+    ):
+        routes[f"{repo}/actions/runs/{run_id}/artifacts?per_page=100"] = [{"json": {"artifacts": [
+            {"id": 1, "name": "manager-gradle", "expired": False},
+            {"id": 2, "name": "manager-spoofed", "expired": False},
+            {"id": 3, "name": "manager", "expired": True},
+            {"id": 4, "name": "manager", "expired": False},
+        ]}}]
+        routes[f"{repo}/actions/artifacts/4/zip"] = [{"zip": {apk: APK_CONTENT}}]
+    return routes
+
+
+def published_apks(names):
+    return {f"{RELEASES}/assets/{APK_IDS[name]}": [{"stdout": APK_CONTENT}] for name in names}
 
 
 def upstream_apks():
@@ -93,6 +127,7 @@ def upstream_apks():
         ]}}],
         KOWSU_ZIP: [{"zip": {KOWSU_APK: APK_CONTENT}}],
         SUKISU_ZIP: [{"zip": {f"apk output/{SUKISU_APK}": APK_CONTENT}}],
+        **new_manager_apks(),
     }
 
 
@@ -133,8 +168,12 @@ class SyncManagersTest(unittest.TestCase):
             calls = json.loads(state_file.read_text())["calls"]
             return result, calls, summary.read_text() if summary.exists() else ""
 
-    def test_all_three_managers_are_verified_in_one_latest_release(self):
+    def test_all_six_managers_are_verified_in_one_latest_release(self):
         routes = sync_routes() | upstream_apks() | new_release_routes()
+        routes[FINASU_RUNS] = runs(run_record(47, event="pull_request"), run_record(43))
+        routes[NEXT_RUNS] = runs(run_record(46, event="pull_request_target"), run_record(45))
+        routes[f"{KSU_REPO}/actions/artifacts/4/zip"][0]["zip"][NEXT_APK] = APK_CONTENT
+        routes[f"{NEXT_REPO}/actions/artifacts/4/zip"][0]["zip"][NEXT_SPOOFED] = APK_CONTENT
         result, calls, summary = self.run_sync(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         upload = next(call for call in calls if call[:2] == ["release", "upload"])
@@ -146,6 +185,36 @@ class SyncManagersTest(unittest.TestCase):
         self.assertIn("make_latest=true", publish)
         self.assertIn("draft=false", publish)
         self.assertIn(f"已发布 · [{TAG}]", summary)
+        self.assertNotIn(NEXT_SPOOFED, summary)
+        for name, run_id in (("FinaSU", 43), ("KernelSU CI", 44), ("KernelSU Next", 45)):
+            self.assertIn(f"**{name}** · [构建 {run_id}](https://example.test/runs/{run_id})", summary)
+
+    def test_three_manager_bundle_supplies_only_the_original_apks(self):
+        routes = sync_routes(release_record(OLD_TAG, names=OLD_APKS))
+        routes.update(published_apks(OLD_APKS) | new_manager_apks() | new_release_routes())
+        result, calls, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"已发布 · [{TAG}]", summary)
+        self.assertIn("reusing published build 825", result.stdout)
+        self.assertIn(UPLOAD, [" ".join(call[:3]) for call in calls])
+
+    def test_next_update_reuses_the_other_five_apks(self):
+        routes = sync_routes(release_record(f"{OLD_TAG}_43_44_40", names=APKS[:-1]))
+        routes.update(published_apks(APKS[:-1]) | new_release_routes())
+        routes.update({k: v for k, v in new_manager_apks().items() if k.startswith(NEXT_REPO)})
+        result, _, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("KernelSU CI: reusing published build 44", result.stdout)
+        self.assertIn("KernelSU Next: using upstream build 45", result.stdout)
+        self.assertIn(f"已发布 · [{TAG}]", summary)
+
+    def test_spoofed_next_cannot_replace_the_regular_manager(self):
+        routes = sync_routes() | upstream_apks()
+        routes[f"{NEXT_REPO}/actions/artifacts/4/zip"] = [{"zip": {NEXT_SPOOFED: APK_CONTENT}}]
+        result, calls, _ = self.run_sync(routes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Unexpected APK count for KernelSU Next", result.stderr)
+        self.assertFalse(any("POST" in call for call in calls))
 
     def test_one_update_reuses_apks_from_older_releases(self):
         legacy = [
@@ -153,7 +222,7 @@ class SyncManagersTest(unittest.TestCase):
             release_record("SukiSU_Forgejo_825", names=[SUKISU_APK]),
         ]
         upstream = upstream_apks()
-        routes = sync_routes(*legacy) | new_release_routes() | {
+        routes = sync_routes(*legacy) | new_release_routes() | new_manager_apks() | {
             BAKA_ARTIFACTS: upstream[BAKA_ARTIFACTS], BAKA_ZIP: upstream[BAKA_ZIP],
             SUKISU_RUNS: runs(forgejo_run(826), forgejo_run()),
             SUKISU_ZIP.replace("run-825", "run-826"): [{"status": 404}],
@@ -172,7 +241,7 @@ class SyncManagersTest(unittest.TestCase):
         routes[SUKISU_RUNS] = runs(forgejo_run(824))
         result, calls, summary = self.run_sync(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(len(calls), 1 + len(APKS))
         self.assertIn("已同步", summary)
         self.assertNotIn(BAKA_UNIVERSAL, summary)
 
@@ -184,7 +253,7 @@ class SyncManagersTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         upload = next(call for call in calls if call[:2] == ["release", "upload"])
         self.assertEqual(upload.index("--repo"), 4)
-        self.assertEqual(Path(upload[3]).name, SUKISU_APK)
+        self.assertEqual(Path(upload[3]).name, NEXT_APK)
         self.assertIn("已补全", summary)
 
     def test_an_incomplete_upload_cannot_be_published(self):
@@ -211,13 +280,14 @@ class SyncManagersTest(unittest.TestCase):
 
     def test_forgejo_server_error_reuses_sukisu_in_a_new_bundle(self):
         upstream = upstream_apks()
-        routes = sync_routes(release_record("Managers_41_40_825")) | new_release_routes() | {
+        routes = sync_routes(release_record("Managers_41_40_825", names=OLD_APKS))
+        routes.update(new_release_routes() | new_manager_apks() | {
             KOWSU_ARTIFACTS: upstream[KOWSU_ARTIFACTS],
             KOWSU_ZIP: upstream[KOWSU_ZIP],
             SUKISU_RUNS: [{"status": 500, "stdout": "Internal server error"}],
             f"{RELEASES}/assets/100": [{"stdout": APK_CONTENT}],
             f"{RELEASES}/assets/103": [{"stdout": APK_CONTENT}],
-        }
+        })
         result, calls, summary = self.run_sync(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Forgejo run lookup returned HTTP 500.", result.stdout)
@@ -228,7 +298,7 @@ class SyncManagersTest(unittest.TestCase):
         self.assertIn(f"已发布 · [{TAG}]", summary)
 
     def test_forgejo_server_error_without_a_published_sukisu_build_fails(self):
-        routes = sync_routes(release_record(names=APKS[:-1]))
+        routes = sync_routes(release_record(names=[apk for apk in APKS if apk != SUKISU_APK]))
         routes[SUKISU_RUNS] = [{"status": 500}]
         result, calls, _ = self.run_sync(routes)
         self.assertNotEqual(result.returncode, 0)

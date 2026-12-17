@@ -1,4 +1,4 @@
-"""Mirror the newest available builds of all three managers in one release."""
+"""Mirror the newest available builds of all managers in one release."""
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -22,7 +22,7 @@ class Manager:
     workflow: str
     artifact: str
     apk_pattern: str
-    legacy_tag: str
+    legacy_tag: str | None = None
     run_limit: int = 10
     forgejo: bool = False
 
@@ -30,6 +30,7 @@ class Manager:
         return re.fullmatch(self.apk_pattern, name) is not None
 
 
+# Release tags store run IDs in this order. Keep the original three slots first.
 MANAGERS = (
     Manager(
         "BakaSU", "Baka-SU/BakaSU", "main", "build-manager.yml", "Manager-release",
@@ -45,10 +46,22 @@ MANAGERS = (
         r"SukiSU_Nova[A-Za-z0-9_.+-]*_[A-Za-z0-9_.+-]+-release\.apk",
         "SukiSU_Forgejo", forgejo=True,
     ),
+    Manager(
+        "FinaSU", "LyraVoid/FinaSU", "master", "build-manager.yml", "manager",
+        r"FinaSU_v[0-9][A-Za-z0-9.+-]*_\d+-release\.apk",
+    ),
+    Manager(
+        "KernelSU CI", "tiann/KernelSU", "main", "build-manager.yml", "manager",
+        r"KernelSU_v[0-9][A-Za-z0-9.+-]*_\d+-release\.apk",
+    ),
+    Manager(
+        "KernelSU Next", "KernelSU-Next/KernelSU-Next", "dev", "build-manager-ci.yml", "manager",
+        r"KernelSU_Next_v[0-9][A-Za-z0-9.+-]*(?<!-spoofed)_\d+-release\.apk",
+    ),
 )
 FORGEJO_URL = "https://git.zako.shirkneko.top:20004"
 CODEBERG_URL = "https://codeberg.org/zako_nya/SukiSU-CI"
-BUNDLE_TAG = re.compile(r"Managers_(\d+)_(\d+)_(\d+)")
+BUNDLE_TAG = re.compile(r"Managers_(\d+)_(\d+)_(\d+)(?:_(\d+)_(\d+)_(\d+))?")
 PAGE_SIZE = 100
 
 
@@ -97,8 +110,12 @@ def previous_builds(releases_endpoint):
 
             for index, manager in enumerate(MANAGERS):
                 if bundle:
+                    if bundle[index + 1] is None:
+                        continue  # The original bundles only covered three managers.
                     run_id = int(bundle[index + 1])
                 else:
+                    if manager.legacy_tag is None:
+                        continue
                     legacy = re.fullmatch(rf"{manager.legacy_tag}_(\d+)", tag)
                     if not legacy:
                         continue
