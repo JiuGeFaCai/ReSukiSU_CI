@@ -60,13 +60,14 @@ MANAGERS = (
     ),
 )
 FORGEJO_URL = "https://git.zako.shirkneko.top:20004"
-CODEBERG_URL = "https://codeberg.org/zako_nya/SukiSU-CI"
+CODEBERG_REPO = "zako_nya/SukiSU-CI"
+CODEBERG_URL = f"https://codeberg.org/{CODEBERG_REPO}"
 BUNDLE_TAG = re.compile(r"Managers_(\d+)_(\d+)_(\d+)(?:_(\d+)_(\d+)_(\d+))?")
 PAGE_SIZE = 100
 
 
-class ForgejoUnavailable(ValueError):
-    """Forgejo could not be reached or returned a server error."""
+class LookupUnavailable(ValueError):
+    """The run listing is unreachable, missing or temporarily unavailable."""
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,46 @@ def previous_builds(releases_endpoint):
         page += 1
 
 
+def lookup_json(service, url):
+    with tempfile.TemporaryDirectory(prefix="manager-sync-lookup-") as temp:
+        # Writing to a file lets curl discard previous response bodies on retries.
+        response_path = Path(temp) / "runs.json"
+        try:
+            status = output(
+                "curl", "--silent", "--show-error", "--retry", "2",
+                "--connect-timeout", "10", "--max-time", "60",
+                "--output", str(response_path), "--write-out", "%{http_code}", url,
+            )
+        except subprocess.CalledProcessError as error:
+            raise LookupUnavailable(
+                f"{service} run lookup failed (curl exit {error.returncode})."
+            ) from error
+        if status == "404" or status.startswith("5"):
+            raise LookupUnavailable(f"{service} run lookup returned HTTP {status}.")
+        if status != "200":
+            raise ValueError(f"{service} run lookup failed (HTTP {status}).")
+        return json.loads(response_path.read_text(encoding="utf-8"))
+
+
+def codeberg_runs(manager):
+    endpoint = f"https://codeberg.org/api/v1/repos/{CODEBERG_REPO}/releases"
+    releases = lookup_json("Codeberg", f"{endpoint}?limit={manager.run_limit}&page=1")
+    if not isinstance(releases, list):
+        raise ValueError("Codeberg did not return a list of releases.")
+    runs = []
+    for release in releases:
+        tag = release["tag_name"]
+        match = re.fullmatch(r"run-([1-9][0-9]*)", tag)
+        if not match or release["draft"] or release["target_commitish"] != manager.branch:
+            continue
+        if any(
+            asset["name"] == f"{manager.artifact}.zip" and asset["size"] > 0
+            for asset in release["assets"]
+        ):
+            runs.append({"id": int(match[1]), "html_url": f"{CODEBERG_URL}/releases/tag/{tag}"})
+    return runs
+
+
 def upstream_runs(manager):
     if manager.forgejo:
         query = urlencode({
@@ -145,24 +186,11 @@ def upstream_runs(manager):
             "limit": manager.run_limit, "page": 1,
         })
         url = f"{FORGEJO_URL}/api/v1/repos/{manager.repo}/actions/runs?{query}"
-        with tempfile.TemporaryDirectory(prefix="manager-sync-forgejo-") as temp:
-            # Writing to a file lets curl discard previous response bodies on retries.
-            response_path = Path(temp) / "runs.json"
-            try:
-                status = output(
-                    "curl", "--silent", "--show-error", "--retry", "2",
-                    "--connect-timeout", "10", "--max-time", "60",
-                    "--output", str(response_path), "--write-out", "%{http_code}", url,
-                )
-            except subprocess.CalledProcessError as error:
-                raise ForgejoUnavailable(
-                    f"Forgejo run lookup failed (curl exit {error.returncode})."
-                ) from error
-            if status.startswith("5"):
-                raise ForgejoUnavailable(f"Forgejo run lookup returned HTTP {status}.")
-            if status != "200":
-                raise ValueError(f"Forgejo run lookup failed (HTTP {status}).")
-            response = json.loads(response_path.read_text(encoding="utf-8"))
+        try:
+            response = lookup_json("Forgejo", url)
+        except LookupUnavailable as error:
+            print(f"::warning::{error} {manager.name}: checking Codeberg releases.")
+            return codeberg_runs(manager)
         runs = [
             run for run in response["workflow_runs"]
             if run["workflow_id"] == manager.workflow and run["prettyref"] == manager.branch
@@ -173,8 +201,7 @@ def upstream_runs(manager):
         response = github_json(f"{endpoint}?branch={manager.branch}&per_page={manager.run_limit}")
         runs = [run for run in response["workflow_runs"] if run["status"] == "completed"]
 
-    eligible = [run for run in runs if run["event"] not in ("pull_request", "pull_request_target")]
-    return sorted(eligible, key=lambda run: int(run["id"]), reverse=True)
+    return [run for run in runs if run["event"] not in ("pull_request", "pull_request_target")]
 
 
 def download_archive(manager, run_id, destination):
@@ -229,7 +256,7 @@ def latest_build(manager, previous, directory):
     archive = directory / "manager.zip"
     try:
         runs = upstream_runs(manager)
-    except ForgejoUnavailable as error:
+    except LookupUnavailable as error:
         if not previous:
             raise
         print(
@@ -237,7 +264,8 @@ def latest_build(manager, previous, directory):
         )
         return previous
 
-    for run in runs:
+    # Codeberg release dates can be unset, so always compare numeric run IDs.
+    for run in sorted(runs, key=lambda run: int(run["id"]), reverse=True):
         run_id = int(run["id"])
         if previous and run_id <= previous.run_id:
             break

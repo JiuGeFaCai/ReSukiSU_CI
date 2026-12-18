@@ -29,6 +29,7 @@ KSU_RUNS = f"{KSU_REPO}/actions/workflows/build-manager.yml/runs?branch=main&per
 NEXT_RUNS = f"{NEXT_REPO}/actions/workflows/build-manager-ci.yml/runs?branch=dev&per_page=10"
 SUKISU_RUNS = (f"{FORGEJO}/api/v1/repos/shirkneko/SukiSU/actions/runs"
                "?workflow_id=ci.yml&ref=refs%2Fheads%2Fmain&limit=10&page=1")
+CODEBERG_RELEASES = "https://codeberg.org/api/v1/repos/zako_nya/SukiSU-CI/releases?limit=10&page=1"
 BAKA_ARTIFACTS = f"{BAKA_REPO}/actions/runs/41/artifacts?per_page=100"
 KOWSU_ARTIFACTS = f"{KOWSU_REPO}/actions/runs/42/artifacts?per_page=100"
 BAKA_ZIP = f"{BAKA_REPO}/actions/artifacts/98/zip"
@@ -63,6 +64,14 @@ def forgejo_run(run_id=825, **fields):
     return run_record(run_id, **{
         "status": "success", "workflow_id": "ci.yml", "prettyref": "main", **fields,
     })
+
+
+def codeberg_release(run_id, **fields):
+    return {
+        "tag_name": f"run-{run_id}", "target_commitish": "main",
+        "draft": False, "prerelease": True,
+        "assets": [{"name": "Manager.zip", "size": 123}], **fields,
+    }
 
 
 def release_record(tag=TAG, *, draft=False, names=APKS):
@@ -278,39 +287,73 @@ class SyncManagersTest(unittest.TestCase):
         self.assertIn("No available manager APK for SukiSU Nova", result.stderr)
         self.assertFalse(any("POST" in call for call in calls))
 
-    def test_forgejo_server_error_reuses_sukisu_in_a_new_bundle(self):
+    def test_forgejo_404_uses_newest_codeberg_manager_by_run_number(self):
+        routes = sync_routes(release_record("Managers_41_42_820_43_44_45"))
+        routes.update(published_apks([name for name in APKS if name != SUKISU_APK]))
+        routes.update(new_release_routes())
+        routes[SUKISU_RUNS] = [{"status": 404}]
+        routes[CODEBERG_RELEASES] = [{"json": [
+            codeberg_release(99), codeberg_release(824), codeberg_release(825),
+            codeberg_release(826, assets=[{"name": "Manager-gradle.zip", "size": 123}]),
+            codeberg_release(827, assets=[{"name": "Manager.zip", "size": 0}]),
+            codeberg_release(828, draft=True), codeberg_release(829, target_commitish="dev"),
+            codeberg_release(830, tag_name="run-830-extra"),
+        ]}]
+        routes[SUKISU_ZIP] = upstream_apks()[SUKISU_ZIP]
+        result, _, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("HTTP 404", result.stdout)
+        self.assertIn("SukiSU Nova: using upstream build 825.", result.stdout)
+        self.assertIn(f"[构建 825]({CODEBERG}/releases/tag/run-825)", summary)
+        self.assertIn(f"已发布 · [{TAG}]", summary)
+
+    def test_codeberg_fallback_does_not_downgrade_or_republish(self):
+        routes = sync_routes(release_record())
+        routes[SUKISU_RUNS] = [{"exit": 7}]
+        routes[CODEBERG_RELEASES] = [{"json": [codeberg_release(824)]}]
+        result, calls, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("curl exit 7", result.stdout)
+        self.assertIn(CODEBERG_RELEASES, [call[-1] for call in calls])
+        self.assertIn("SukiSU Nova: reusing published build 825.", result.stdout)
+        self.assertIn("已同步", summary)
+
+    def test_both_lookups_unavailable_reuses_sukisu_in_a_new_bundle(self):
         upstream = upstream_apks()
         routes = sync_routes(release_record("Managers_41_40_825", names=OLD_APKS))
         routes.update(new_release_routes() | new_manager_apks() | {
             KOWSU_ARTIFACTS: upstream[KOWSU_ARTIFACTS],
             KOWSU_ZIP: upstream[KOWSU_ZIP],
             SUKISU_RUNS: [{"status": 500, "stdout": "Internal server error"}],
+            CODEBERG_RELEASES: [{"status": 503}],
             f"{RELEASES}/assets/100": [{"stdout": APK_CONTENT}],
             f"{RELEASES}/assets/103": [{"stdout": APK_CONTENT}],
         })
         result, calls, summary = self.run_sync(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Forgejo run lookup returned HTTP 500.", result.stdout)
+        self.assertIn("Codeberg run lookup returned HTTP 503.", result.stdout)
         self.assertIn("SukiSU Nova: reusing published build 825.", result.stdout)
         self.assertIn("KowSU: using upstream build 42.", result.stdout)
         upload = next(call for call in calls if call[:2] == ["release", "upload"])
         self.assertCountEqual([Path(path).name for path in upload[3:upload.index("--repo")]], APKS)
         self.assertIn(f"已发布 · [{TAG}]", summary)
 
-    def test_forgejo_server_error_without_a_published_sukisu_build_fails(self):
+    def test_both_lookups_unavailable_without_a_published_sukisu_build_fails(self):
         routes = sync_routes(release_record(names=[apk for apk in APKS if apk != SUKISU_APK]))
-        routes[SUKISU_RUNS] = [{"status": 500}]
+        routes[SUKISU_RUNS] = [{"status": 404}]
+        routes[CODEBERG_RELEASES] = [{"status": 503}]
         result, calls, _ = self.run_sync(routes)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Forgejo run lookup returned HTTP 500.", result.stderr)
+        self.assertIn("Codeberg run lookup returned HTTP 503.", result.stderr)
         self.assertFalse(any("POST" in call for call in calls))
 
-    def test_forgejo_client_error_is_reported_even_with_a_published_build(self):
+    def test_forgejo_forbidden_is_reported_even_with_a_published_build(self):
         routes = sync_routes(release_record())
-        routes[SUKISU_RUNS] = [{"status": 404}]
+        routes[SUKISU_RUNS] = [{"status": 403}]
         result, calls, _ = self.run_sync(routes)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Forgejo run lookup failed (HTTP 404).", result.stderr)
+        self.assertIn("Forgejo run lookup failed (HTTP 403).", result.stderr)
         self.assertFalse(any("POST" in call for call in calls))
 
     def test_unexpected_apk_name_prevents_creating_a_release(self):
