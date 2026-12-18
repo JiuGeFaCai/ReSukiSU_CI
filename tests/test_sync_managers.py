@@ -1,5 +1,6 @@
 """Exercise the real bundle workflow against local gh and curl fixtures."""
 
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -183,12 +184,20 @@ class SyncManagersTest(unittest.TestCase):
         routes[NEXT_RUNS] = runs(run_record(46, event="pull_request_target"), run_record(45))
         routes[f"{KSU_REPO}/actions/artifacts/4/zip"][0]["zip"][NEXT_APK] = APK_CONTENT
         routes[f"{NEXT_REPO}/actions/artifacts/4/zip"][0]["zip"][NEXT_SPOOFED] = APK_CONTENT
+        beijing = timezone(timedelta(hours=8))
+        start = datetime.now(beijing)
         result, calls, summary = self.run_sync(routes)
+        end = datetime.now(beijing)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         upload = next(call for call in calls if call[:2] == ["release", "upload"])
         self.assertEqual(upload[2], TAG)
         self.assertCountEqual([Path(path).name for path in upload[3:upload.index("--repo")]], APKS)
         create, verify, publish = calls[-4], calls[-2], calls[-1]
+        title = next(arg for arg in create if arg.startswith("name="))
+        self.assertIn(title, {
+            f"name=管理器 APK 合集 · {moment:%Y-%m-%d %H:%M} 北京时间"
+            for moment in (start, end)
+        })
         self.assertIn("draft=true", create)
         self.assertEqual(verify, ["api", RELEASE_ID])
         self.assertIn("make_latest=true", publish)

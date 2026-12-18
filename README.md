@@ -13,7 +13,7 @@
 | [KernelSU CI](https://github.com/tiann/KernelSU/actions/workflows/build-manager.yml) | `main` | 官方 Build Manager 的 `manager` 完整版 |
 | [KernelSU Next](https://github.com/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml) | `dev` | Build Manager CI 的 `manager` 普通版，排除 `spoofed` 版 |
 
-[Sync Manager APKs](https://github.com/JiuGeFaCai/ReSukiSU_CI/actions/workflows/CI.yml) 每天在 UTC 00:17、05:17、10:17、15:17 和 20:17 检查更新，也支持手动运行。
+[Sync Manager APKs](https://github.com/JiuGeFaCai/ReSukiSU_CI/actions/workflows/CI.yml) 每天在北京时间 04:17、08:17、13:17、18:17 和 23:17 检查更新，也支持手动运行。合集标题也使用北京时间（UTC+8）。
 
 每次同步选取各应用最新可用的构建。没有新包时，沿用已发布的 APK，前三款也可从旧的三款合集复用。收齐六个 APK 并核对附件大小后，工作流将合集设为 Latest。
 

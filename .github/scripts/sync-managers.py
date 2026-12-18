@@ -1,7 +1,7 @@
 """Mirror the newest available builds of all managers in one release."""
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -12,6 +12,7 @@ import sys
 import tempfile
 from urllib.parse import urlencode
 from zipfile import BadZipFile, ZipFile
+from zoneinfo import ZoneInfo
 
 
 @dataclass(frozen=True)
@@ -315,7 +316,7 @@ def publish_bundle(repo, releases_endpoint, tag, release, builds, directory, not
 
     repairing = release is not None
     if release is None:
-        date = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        date = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M 北京时间")
         release = github_json(
             releases_endpoint, "--method", "POST", "-f", f"tag_name={tag}",
             "-f", f"name=管理器 APK 合集 · {date}", "-f", f"body={notes}", "-F", "draft=true",
