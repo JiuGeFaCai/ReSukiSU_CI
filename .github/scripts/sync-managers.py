@@ -43,8 +43,8 @@ MANAGERS = (
         r"KowSU[A-Za-z0-9_.+-]*_[A-Za-z0-9_.+-]+-release\.apk", "KowSU",
     ),
     Manager(
-        "SukiSU Nova", "shirkneko/SukiSU", "main", "ci.yml", "Manager",
-        r"SukiSU_Nova[A-Za-z0-9_.+-]*_[A-Za-z0-9_.+-]+-release\.apk",
+        "SukiSU Nova", "shirkneko/SukiSU", "main", "ci.yml", "sukisu-manager",
+        r"SukiSU_Nova_v[0-9][A-Za-z0-9.+-]*_\d+-release\.apk",
         "SukiSU_Forgejo", forgejo=True,
     ),
     Manager(
@@ -60,7 +60,8 @@ MANAGERS = (
         r"KernelSU_Next_v[0-9][A-Za-z0-9.+-]*(?<!-spoofed)_\d+-release\.apk",
     ),
 )
-FORGEJO_URL = "https://git.zako.shirkneko.top:20004"
+FORGEJO_URL = "https://git.nya.shirkneko.top:20003"
+CODEBERG_ARCHIVE = "Manager.zip"
 CODEBERG_REPO = "zako_nya/SukiSU-CI"
 CODEBERG_URL = f"https://codeberg.org/{CODEBERG_REPO}"
 BUNDLE_TAG = re.compile(r"Managers_(\d+)_(\d+)_(\d+)(?:_(\d+)_(\d+)_(\d+))?")
@@ -68,7 +69,7 @@ PAGE_SIZE = 100
 
 
 class LookupUnavailable(ValueError):
-    """The run listing is unreachable, missing or temporarily unavailable."""
+    """The upstream listing or download is missing or temporarily unavailable."""
 
 
 @dataclass(frozen=True)
@@ -140,7 +141,8 @@ def previous_builds(releases_endpoint):
         page += 1
 
 
-def lookup_json(service, url):
+def lookup_json(service, url, kind="run"):
+    lookup = f"{service} {kind} lookup"
     with tempfile.TemporaryDirectory(prefix="manager-sync-lookup-") as temp:
         # Writing to a file lets curl discard previous response bodies on retries.
         response_path = Path(temp) / "runs.json"
@@ -152,12 +154,12 @@ def lookup_json(service, url):
             )
         except subprocess.CalledProcessError as error:
             raise LookupUnavailable(
-                f"{service} run lookup failed (curl exit {error.returncode})."
+                f"{lookup} failed (curl exit {error.returncode})."
             ) from error
         if status == "404" or status.startswith("5"):
-            raise LookupUnavailable(f"{service} run lookup returned HTTP {status}.")
+            raise LookupUnavailable(f"{lookup} returned HTTP {status}.")
         if status != "200":
-            raise ValueError(f"{service} run lookup failed (HTTP {status}).")
+            raise ValueError(f"{lookup} failed (HTTP {status}).")
         return json.loads(response_path.read_text(encoding="utf-8"))
 
 
@@ -173,7 +175,7 @@ def codeberg_runs(manager):
         if not match or release["draft"] or release["target_commitish"] != manager.branch:
             continue
         if any(
-            asset["name"] == f"{manager.artifact}.zip" and asset["size"] > 0
+            asset["name"] == CODEBERG_ARCHIVE and asset["size"] > 0
             for asset in release["assets"]
         ):
             runs.append({"id": int(match[1]), "html_url": f"{CODEBERG_URL}/releases/tag/{tag}"})
@@ -187,15 +189,11 @@ def upstream_runs(manager):
             "limit": manager.run_limit, "page": 1,
         })
         url = f"{FORGEJO_URL}/api/v1/repos/{manager.repo}/actions/runs?{query}"
-        try:
-            response = lookup_json("Forgejo", url)
-        except LookupUnavailable as error:
-            print(f"::warning::{error} {manager.name}: checking Codeberg releases.")
-            return codeberg_runs(manager)
+        response = lookup_json("Forgejo", url)
         runs = [
             run for run in response["workflow_runs"]
             if run["workflow_id"] == manager.workflow and run["prettyref"] == manager.branch
-            and run["status"] in ("success", "failure", "cancelled", "skipped")
+            and run["status"] == "success"
         ]
     else:
         endpoint = f"repos/{manager.repo}/actions/workflows/{manager.workflow}/runs"
@@ -205,32 +203,57 @@ def upstream_runs(manager):
     return [run for run in runs if run["event"] not in ("pull_request", "pull_request_target")]
 
 
-def download_archive(manager, run_id, destination):
-    if manager.forgejo:
-        url = f"{CODEBERG_URL}/releases/download/run-{run_id}/{manager.artifact}.zip"
+def download_zip(url, destination, run_id):
+    try:
         status = output(
             "curl", "--silent", "--show-error", "--location", "--retry", "2",
+            "--retry-all-errors", "--retry-max-time", "1800", "--proto", "=https",
             "--connect-timeout", "10", "--max-time", "1800",
             "--output", str(destination), "--write-out", "%{http_code}", url,
         )
-        if status == "404":
-            return False
-        if status != "200":
-            raise ValueError(f"Cannot download {manager.artifact} for run {run_id} (HTTP {status}).")
-    else:
-        repo = f"repos/{manager.repo}"
-        artifact_name = json.dumps(manager.artifact)
-        artifact_ids = output(
-            "gh", "api", "--paginate", f"{repo}/actions/runs/{run_id}/artifacts?per_page=100",
-            "--jq", f".artifacts[] | select(.name == {artifact_name} and (.expired | not)) | .id",
-        ).splitlines()
-        if not artifact_ids:
-            return False
-        with destination.open("wb") as archive:
-            subprocess.run(
-                ["gh", "api", f"{repo}/actions/artifacts/{int(artifact_ids[0])}/zip"],
-                stdout=archive, check=True,
-            )
+    except subprocess.CalledProcessError as error:
+        raise LookupUnavailable(
+            f"Manager archive download for run {run_id} failed (curl exit {error.returncode})."
+        ) from error
+    if status in ("404", "410"):
+        return False
+    if status.startswith("5"):
+        raise LookupUnavailable(f"Manager archive for run {run_id} returned HTTP {status}.")
+    if status != "200":
+        raise ValueError(f"Cannot download manager archive for run {run_id} (HTTP {status}).")
+    return True
+
+
+def download_forgejo_archive(manager, run_id, destination):
+    # Forgejo uses the global run ID for the API, not the number in the web URL.
+    api = f"{FORGEJO_URL}/api/v1/repos/{manager.repo}/actions"
+    artifacts = lookup_json("Forgejo", f"{api}/runs/{run_id}/artifacts", "artifact")
+    if not isinstance(artifacts, list):
+        raise ValueError("Forgejo did not return a list of artifacts.")
+    for artifact in artifacts:
+        if (artifact["name"] != manager.artifact or artifact["expired"]
+                or artifact["size_in_bytes"] <= 0 or artifact["run_id"] != run_id):
+            continue
+        url = f"{api}/artifacts/{int(artifact['id'])}/zip"
+        if download_zip(url, destination, run_id):
+            return True
+    return False
+
+
+def download_github_archive(manager, run_id, destination):
+    repo = f"repos/{manager.repo}"
+    artifact_name = json.dumps(manager.artifact)
+    artifact_ids = output(
+        "gh", "api", "--paginate", f"{repo}/actions/runs/{run_id}/artifacts?per_page=100",
+        "--jq", f".artifacts[] | select(.name == {artifact_name} and (.expired | not)) | .id",
+    ).splitlines()
+    if not artifact_ids:
+        return False
+    with destination.open("wb") as archive:
+        subprocess.run(
+            ["gh", "api", f"{repo}/actions/artifacts/{int(artifact_ids[0])}/zip"],
+            stdout=archive, check=True,
+        )
     return True
 
 
@@ -253,29 +276,44 @@ def extract_apks(manager, archive_path, destination):
     return [Apk(name, member.file_size) for name, member in sorted(apks.items())]
 
 
-def latest_build(manager, previous, directory):
+def newer_build(manager, previous, directory, *, codeberg=False):
     archive = directory / "manager.zip"
-    try:
-        runs = upstream_runs(manager)
-    except LookupUnavailable as error:
-        if not previous:
-            raise
-        print(
-            f"::warning::{error} {manager.name}: reusing published build {previous.run_id}."
-        )
-        return previous
-
+    runs = codeberg_runs(manager) if codeberg else upstream_runs(manager)
     # Codeberg release dates can be unset, so always compare numeric run IDs.
     for run in sorted(runs, key=lambda run: int(run["id"]), reverse=True):
         run_id = int(run["id"])
         if previous and run_id <= previous.run_id:
             break
-        if download_archive(manager, run_id, archive):
+        if codeberg:
+            url = f"{CODEBERG_URL}/releases/download/run-{run_id}/{CODEBERG_ARCHIVE}"
+            available = download_zip(url, archive, run_id)
+        elif manager.forgejo:
+            available = download_forgejo_archive(manager, run_id, archive)
+        else:
+            available = download_github_archive(manager, run_id, archive)
+        if available:
             apks = extract_apks(manager, archive, directory)
             archive.unlink()
             print(f"{manager.name}: using upstream build {run_id}.")
             return Build(run_id, run["html_url"], apks)
-        print(f"::warning::{manager.name} run {run_id} has no available {manager.artifact} archive.")
+        print(f"::warning::{manager.name} run {run_id} has no available manager archive.")
+    return None
+
+
+def latest_build(manager, previous, directory):
+    try:
+        build = newer_build(manager, previous, directory)
+    except LookupUnavailable as error:
+        print(f"::warning::{error} {manager.name}: checking Codeberg releases.")
+        try:
+            build = newer_build(manager, previous, directory, codeberg=True)
+        except LookupUnavailable as fallback_error:
+            if not previous:
+                raise
+            print(f"::warning::{fallback_error} {manager.name}: reusing published build {previous.run_id}.")
+            return previous
+    if build:
+        return build
     if previous:
         print(f"{manager.name}: reusing published build {previous.run_id}.")
         return previous

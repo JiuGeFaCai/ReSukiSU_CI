@@ -20,7 +20,7 @@ KOWSU_REPO = "repos/KOWX712/KernelSU"
 FINASU_REPO = "repos/LyraVoid/FinaSU"
 KSU_REPO = "repos/tiann/KernelSU"
 NEXT_REPO = "repos/KernelSU-Next/KernelSU-Next"
-FORGEJO = "https://git.zako.shirkneko.top:20004"
+FORGEJO = "https://git.nya.shirkneko.top:20003"
 CODEBERG = "https://codeberg.org/zako_nya/SukiSU-CI"
 
 BAKA_RUNS = f"{BAKA_REPO}/actions/workflows/build-manager.yml/runs?branch=main&per_page=50"
@@ -35,7 +35,10 @@ BAKA_ARTIFACTS = f"{BAKA_REPO}/actions/runs/41/artifacts?per_page=100"
 KOWSU_ARTIFACTS = f"{KOWSU_REPO}/actions/runs/42/artifacts?per_page=100"
 BAKA_ZIP = f"{BAKA_REPO}/actions/artifacts/98/zip"
 KOWSU_ZIP = f"{KOWSU_REPO}/actions/artifacts/99/zip"
-SUKISU_ZIP = f"{CODEBERG}/releases/download/run-825/Manager.zip"
+SUKISU_ACTIONS = f"{FORGEJO}/api/v1/repos/shirkneko/SukiSU/actions"
+SUKISU_ARTIFACTS = f"{SUKISU_ACTIONS}/runs/825/artifacts"
+SUKISU_ZIP = f"{SUKISU_ACTIONS}/artifacts/5435/zip"
+CODEBERG_ZIP = f"{CODEBERG}/releases/download/run-825/Manager.zip"
 
 BAKA_ARM = "BakaSU_v4.2.0-rc3_35304-arm64-v8a-release.apk"
 BAKA_UNIVERSAL = "BakaSU_v4.2.0-rc3_35304-universal-release.apk"
@@ -65,6 +68,13 @@ def forgejo_run(run_id=825, **fields):
     return run_record(run_id, **{
         "status": "success", "workflow_id": "ci.yml", "prettyref": "main", **fields,
     })
+
+
+def forgejo_artifact(**fields):
+    return {
+        "id": 5435, "run_id": 825, "name": "sukisu-manager", "expired": False,
+        "size_in_bytes": 1234, **fields,
+    }
 
 
 def codeberg_release(run_id, **fields):
@@ -136,6 +146,13 @@ def upstream_apks():
             {"id": 99, "name": "manager", "expired": False},
         ]}}],
         KOWSU_ZIP: [{"zip": {KOWSU_APK: APK_CONTENT}}],
+        SUKISU_ARTIFACTS: [{"json": [
+            forgejo_artifact(id=5434, name="Manager-gradle"),
+            forgejo_artifact(id=5433, expired=True),
+            forgejo_artifact(id=5432, size_in_bytes=0),
+            forgejo_artifact(id=5431, run_id=824),
+            forgejo_artifact(),
+        ]}],
         SUKISU_ZIP: [{"zip": {f"apk output/{SUKISU_APK}": APK_CONTENT}}],
         **new_manager_apks(),
     }
@@ -243,13 +260,14 @@ class SyncManagersTest(unittest.TestCase):
         routes = sync_routes(*legacy) | new_release_routes() | new_manager_apks() | {
             BAKA_ARTIFACTS: upstream[BAKA_ARTIFACTS], BAKA_ZIP: upstream[BAKA_ZIP],
             SUKISU_RUNS: runs(forgejo_run(826), forgejo_run()),
-            SUKISU_ZIP.replace("run-825", "run-826"): [{"status": 404}],
+            f"{SUKISU_ACTIONS}/runs/826/artifacts": [{"json": [forgejo_artifact(run_id=826)]}],
+            SUKISU_ZIP: [{"status": 404}],
             f"{RELEASES}/assets/102": [{"stdout": APK_CONTENT}],
             f"{RELEASES}/assets/103": [{"stdout": APK_CONTENT}],
         }
         result, _, summary = self.run_sync(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("no available Manager archive", result.stdout)
+        self.assertIn("no available manager archive", result.stdout)
         self.assertIn("reusing published build 825", result.stdout)
         self.assertIn("KowSU_42", summary)
         self.assertIn("SukiSU_Forgejo_825", summary)
@@ -288,12 +306,69 @@ class SyncManagersTest(unittest.TestCase):
         routes = sync_routes() | upstream_apks()
         routes[SUKISU_RUNS] = runs(
             forgejo_run(status="running"), forgejo_run(event="pull_request"),
+            forgejo_run(status="failure"), forgejo_run(event="pull_request_target"),
             forgejo_run(workflow_id="other.yml"), forgejo_run(prettyref="dev"),
         )
         del routes[SUKISU_ZIP]
         result, calls, _ = self.run_sync(routes)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No available manager APK for SukiSU Nova", result.stderr)
+        self.assertFalse(any("POST" in call for call in calls))
+
+    def test_forgejo_uses_run_id_and_artifact_id_for_the_universal_manager(self):
+        routes = sync_routes(release_record("Managers_41_42_820_43_44_45"))
+        routes.update(published_apks([name for name in APKS if name != SUKISU_APK]))
+        routes.update(new_release_routes())
+        run_url = f"{FORGEJO}/shirkneko/SukiSU/actions/runs/647"
+        routes[SUKISU_RUNS] = runs(forgejo_run(index_in_repo=647, html_url=run_url))
+        routes[SUKISU_ARTIFACTS] = upstream_apks()[SUKISU_ARTIFACTS]
+        routes[SUKISU_ZIP] = [{"zip": {
+            SUKISU_APK: APK_CONTENT,
+            SUKISU_APK.replace("-release.apk", "-arm64-v8a-release.apk"): APK_CONTENT,
+            SUKISU_APK.replace("-release.apk", "-x86_64-release.apk"): APK_CONTENT,
+        }}]
+        result, calls, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"[构建 825]({run_url})", summary)
+        self.assertIn(f"已发布 · [{TAG}]", summary)
+        download = next(call for call in calls if call[-1] == SUKISU_ZIP)
+        self.assertIn("--retry-all-errors", download)
+        self.assertNotIn("codeberg.org", str(calls))
+
+    def test_missing_or_expired_artifact_tries_an_older_usable_run(self):
+        routes = sync_routes() | upstream_apks() | new_release_routes()
+        routes[SUKISU_RUNS] = runs(forgejo_run(), forgejo_run(826), forgejo_run(827))
+        routes[f"{SUKISU_ACTIONS}/runs/827/artifacts"] = [{"json": []}]
+        routes[f"{SUKISU_ACTIONS}/runs/826/artifacts"] = [{"json": [
+            forgejo_artifact(run_id=826, expired=True),
+        ]}]
+        result, _, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("run 827 has no available", result.stdout)
+        self.assertIn("run 826 has no available", result.stdout)
+        self.assertIn(f"已发布 · [{TAG}]", summary)
+
+    def test_forgejo_artifact_lookup_outage_checks_codeberg(self):
+        routes = sync_routes() | upstream_apks() | new_release_routes()
+        routes[SUKISU_ARTIFACTS] = [{"status": 504}]
+        routes[CODEBERG_RELEASES] = [{"json": [codeberg_release(825)]}]
+        routes[CODEBERG_ZIP] = routes.pop(SUKISU_ZIP)
+        result, _, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("Forgejo artifact lookup returned HTTP 504", result.stdout)
+        self.assertIn(f"[构建 825]({CODEBERG}/releases/tag/run-825)", summary)
+
+    def test_archive_timeout_and_unavailable_mirror_keep_the_published_id(self):
+        routes = sync_routes(release_record())
+        routes[SUKISU_RUNS] = runs(forgejo_run(826))
+        routes[f"{SUKISU_ACTIONS}/runs/826/artifacts"] = [{"json": [forgejo_artifact(run_id=826)]}]
+        routes[SUKISU_ZIP] = [{"exit": 28}]
+        routes[CODEBERG_RELEASES] = [{"status": 503}]
+        result, calls, summary = self.run_sync(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("curl exit 28", result.stdout)
+        self.assertIn("reusing published build 825", result.stdout)
+        self.assertIn(f"已同步 · [{TAG}]", summary)
         self.assertFalse(any("POST" in call for call in calls))
 
     def test_forgejo_404_uses_newest_codeberg_manager_by_run_number(self):
@@ -308,7 +383,7 @@ class SyncManagersTest(unittest.TestCase):
             codeberg_release(828, draft=True), codeberg_release(829, target_commitish="dev"),
             codeberg_release(830, tag_name="run-830-extra"),
         ]}]
-        routes[SUKISU_ZIP] = upstream_apks()[SUKISU_ZIP]
+        routes[CODEBERG_ZIP] = upstream_apks()[SUKISU_ZIP]
         result, _, summary = self.run_sync(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("HTTP 404", result.stdout)
@@ -363,6 +438,14 @@ class SyncManagersTest(unittest.TestCase):
         result, calls, _ = self.run_sync(routes)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Forgejo run lookup failed (HTTP 403).", result.stderr)
+        self.assertFalse(any("POST" in call for call in calls))
+
+    def test_incomplete_forgejo_zip_cannot_be_published(self):
+        routes = sync_routes() | upstream_apks()
+        routes[SUKISU_ZIP] = [{"stdout": "partial zip"}]
+        result, calls, _ = self.run_sync(routes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("not a zip file", result.stderr)
         self.assertFalse(any("POST" in call for call in calls))
 
     def test_unexpected_apk_name_prevents_creating_a_release(self):
